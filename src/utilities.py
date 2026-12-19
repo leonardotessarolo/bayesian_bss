@@ -4,7 +4,12 @@ import numpy as np
 import jax.numpy as jnp
 import itertools
 
+import dill
+import logging
+from .logging import LoggingUtilities
+
 import scipy.stats as st
+from sklearn.mixture import GaussianMixture
 
 import plotly.graph_objects as go
 from matplotlib import pyplot as plt
@@ -39,11 +44,16 @@ class PosteriorUtilities:
                     posteriori = NOBS*np.log(np.abs(np.linalg.det(B))) + np.log(priori)
                     y=B@x
                     iterator = np.ndindex(x.shape)
-                    posteriori += np.sum(np.log(
-                        np.array([
-                            source_pdf_fn(y[i,j]) for i,j in iterator
-                        ])
-                    ))
+                    # Evaluate data-dependent posterior term
+                    with np.errstate(
+                        divide='ignore',
+                        invalid='ignore'
+                    ):
+                        posteriori += np.sum(np.log(
+                            np.array([
+                                source_pdf_fn(y[i,j]) for i,j in iterator
+                            ])
+                        ))
                 elif priori == 0:
                     posteriori = -np.inf
                 else:
@@ -101,6 +111,184 @@ class PosteriorUtilities:
                 source_pdf_fn=source_pdf_fn,
                 prior_pdf_fn=prior_pdf_fn
             )
+        
+
+    @staticmethod
+    def select_posterior_modes(
+        chains,
+        prior_center,
+        samples_per_chain,
+        K_max=16,
+        knee_tol=0.01,
+        tie_tol=0.2,
+        max_fit_samples=100000,
+        min_chain_var=1E-20,
+        seed=0,
+        log_posterior_fn=None,
+        x=None
+    ):
+        """
+            Clusters broad-analysis MCMC samples with Gaussian mixtures and returns the
+            Gaussian mean (posterior mode) closest to the prior center.
+
+            Number of components K: smallest K whose BIC gain from K to K+1 is below
+            knee_tol times the total gain BIC(1) - min BIC ("knee" rule).
+            Permutation/sign ambiguity: chooses the Gaussian mean closest (Frobenius)
+            to prior_center; means within tie_tol of the smallest distance are
+            disambiguated by largest trace (diagonal-dominant, positive form).
+
+            Parameters
+                chains: list of arrays (n_iterations, n, n), one per chain
+                prior_center: array (n, n), center of the prior (B or I)
+                samples_per_chain: number of final samples retained per chain
+                log_posterior_fn, x: optional, used only to report log-posteriors
+
+            Returns
+                dict with 'mode', 'K', 'bic', 'means', 'distances', 'n_retained_chains'
+                and, if log_posterior_fn is given, 'log_posterior_means'
+        """
+        shape = np.asarray(prior_center).shape
+
+        # Retain final window of each chain and discard stuck chains (zero variance)
+        windows = [np.asarray(c)[-samples_per_chain:] for c in chains]
+        windows = [
+            w for w in windows
+            if np.any(np.var(w, axis=0) > min_chain_var)
+        ]
+        samples = np.concatenate(windows, axis=0).reshape(-1, int(np.prod(shape)))
+
+        # Subsample (deterministic) to limit fitting cost
+        rng = np.random.default_rng(seed)
+        if len(samples) > max_fit_samples:
+            samples = samples[rng.choice(len(samples), size=max_fit_samples, replace=False)]
+
+        # Fit GMMs for K = 1, ..., K_max
+        gmms = [
+            GaussianMixture(
+                n_components=k,
+                covariance_type='full',
+                n_init=5,
+                reg_covar=1E-5,
+                tol=1E-5,
+                max_iter=1000,
+                random_state=seed
+            ).fit(samples) for k in range(1, K_max + 1)
+        ]
+        bic = np.array([g.bic(samples) for g in gmms])
+
+        # Knee rule: move from K to K+1 only while the relative BIC reduction is >= knee_tol
+        rel_gains = (bic[:-1] - bic[1:]) / np.abs(bic[:-1]) 
+        K = 1
+        while K < K_max and rel_gains[K - 1] >= knee_tol:
+            K += 1
+
+        # Gaussian means of the chosen model and distances to the prior center
+        means = gmms[K - 1].means_.reshape((K,) + shape)
+        distances = np.linalg.norm(
+            means - prior_center,
+            axis=(1, 2)
+        )
+
+        # Closest to prior center, with trace tie-break
+        near = np.where(distances <= distances.min() + tie_tol)[0]
+        best = near[np.argmax([np.trace(means[i]) for i in near])]
+
+        result = {
+            'mode': means[best],
+            'K': K,
+            'bic': bic,
+            'means': means,
+            'distances': distances,
+            'n_retained_chains': len(windows)
+        }
+        if log_posterior_fn is not None and x is not None:
+            result['log_posterior_means'] = np.array([
+                float(log_posterior_fn(x=x, B=m)) for m in means
+            ])
+        return result
+    
+
+    @staticmethod
+    def select_and_export_modes(
+        broad_experiment_dir,
+        starting_points_file='gmm_means_starting_points.pkl',
+        report_file='mode_selection_report.pkl',
+        **selection_kwargs
+    ):
+        """
+            Reads the broad experiment, selects one posterior mode per test case with
+            PosteriorUtilities.select_posterior_modes and exports the starting points
+            (read by the narrow executor) and a report (K, BIC curves, means, ...).
+
+            Parameters
+                broad_experiment_dir: Path of the broad experiment
+                starting_points_file: file name read by the narrow executor
+                report_file: file name of the mode selection report
+                selection_kwargs: forwarded to select_posterior_modes (K_max, knee_tol, ...)
+
+            Returns
+                starting_points: dict test case -> (n, n) array
+                report: dict test case -> output of select_posterior_modes
+        """
+        # Local import: executor.py imports PosteriorUtilities from this module,
+        # so a top-level import would be circular.
+        from .executor import DiscreteExperimentParser
+
+        # Own log file in the broad experiment directory
+        LoggingUtilities.configure_logging(
+            log_dir=broad_experiment_dir,
+            log_type='mode_selection'
+        )
+        logger = logging.getLogger(__name__)
+
+        # Parse broad results. R-hat never converges in the broad analysis (multimodal
+        # posterior), so convergence filtering must be disabled.
+        parser = DiscreteExperimentParser(
+            broad_experiment_dir,
+            filter_converged=False
+        )
+        parser.parse(verbose=True)
+        cfg = parser.execution_config
+
+        # Retained samples per chain and source model
+        samples_per_chain = cfg['mcmc']['n_samples'] // cfg['mcmc']['parallel_chains']
+        source_pdf = StandardLogisticSource(use_jax=True).get()
+
+        starting_points = {}
+        report = {}
+        for case, case_cfg in cfg['sim']['test_cases'].items():
+            prior = cfg['sim']['priors'][case_cfg['prior']]
+            log_posterior_fn = PosteriorUtilities.get_log_posterior_fn(
+                source_pdf_fn=source_pdf,
+                prior_pdf_fn=prior.get(),
+                use_jax=True
+            )
+
+            result = PosteriorUtilities.select_posterior_modes(
+                chains=parser.parsed_results[case]['mmse']['samples'][0],
+                prior_center=prior.center,
+                samples_per_chain=samples_per_chain,
+                seed=cfg['general']['seed'],
+                log_posterior_fn=log_posterior_fn,
+                x=parser.signals[case]['x'],
+                **selection_kwargs
+            )
+
+            starting_points[case] = result['mode']
+            report[case] = result
+            logger.info(
+                'Case {}: K={}, retained chains={}, mode=\n{}'.format(
+                    case, result['K'], result['n_retained_chains'], result['mode']
+                )
+            )
+
+        # Export: starting points where the narrow executor reads them, plus report
+        with (broad_experiment_dir / starting_points_file).open('wb') as f:
+            dill.dump(starting_points, f)
+        with (broad_experiment_dir / report_file).open('wb') as f:
+            dill.dump(report, f)
+
+        return starting_points, report
 
 
 class AnalysisUtilities:
@@ -565,7 +753,8 @@ class GenerateConfigs:
         nobs,
         A,
         B,
-        seed
+        seed,
+        starting_value_experiment=None
     ): 
         def __get_general_configs(
             mode,
@@ -623,16 +812,23 @@ class GenerateConfigs:
                 'seed': seed
             }
         
-        def __get_initialization_configs(mode):
-            if mode=='narrow':
+        def __get_initialization_configs(
+            mode,
+            starting_value_experiment
+        ):
+            if mode == 'narrow':
+                if starting_value_experiment is None:
+                    raise ValueError(
+                        "mode='narrow' needs starting_value_experiment, which is the name of the broad experiment with gmm_means_starting_points.pkl."
+                    )
                 return {
                     'strategy': 'gmm',
-                    'starting_value_experiment': 'CBA_SBRT_broad_analysis'
+                    'starting_value_experiment': starting_value_experiment
                 }
-            elif mode=='broad':
+            elif mode == 'broad':
                 return {
                     'strategy': 'random',
-                    'starting_value_experiment': 'posterior_broad_analysis_low_var_1M'
+                    'starting_value_experiment': None
                 }
         
 
@@ -690,7 +886,7 @@ class GenerateConfigs:
                 # Minimum iterations
                 'min_it': min_it,
                 # Learning rate
-                'learning_rate': 1E-6,
+                'learning_rate': 1E-3,
                 # Persistance iterations for stopping criterion
                 'stopping_criterion_persistance_its': 20
             }
@@ -700,9 +896,9 @@ class GenerateConfigs:
             if mode=='narrow':
                 scale=0.1
                 exploration_var=5E-4
-                n_samples=30000
+                n_samples=80000
                 parallel_chains=4
-                max_it=20000
+                max_it=50000
                 R_hat_minimum_burn_in=2000
                 auto_adjust_exploration_var=True
             elif mode=='broad':
@@ -710,8 +906,8 @@ class GenerateConfigs:
                 exploration_var=1E-4
                 n_samples=100000
                 parallel_chains=100
-                max_it=25000
-                R_hat_minimum_burn_in=10000
+                max_it=11000
+                R_hat_minimum_burn_in=9000
                 auto_adjust_exploration_var=False
             
             return {
@@ -732,6 +928,8 @@ class GenerateConfigs:
                 'max_it':max_it,
                 # Convergence threshold for R-hat diagnostic
                 'R_hat_thresh': 1.01,
+                # Minimum ESS (total over chains) per coefficient for convergence
+                'ESS_min': 400,
                 # Interval at which R-hat will be evaluated
                 'R_hat_evaluation_step': 500,
                 # Number of consecutive convergent evaluations necessary
@@ -860,7 +1058,10 @@ class GenerateConfigs:
         )
 
         # Add initialization configs
-        configs['initialization'] = __get_initialization_configs(mode=mode)
+        configs['initialization'] = __get_initialization_configs(
+            mode=mode,
+            starting_value_experiment=starting_value_experiment
+        )
 
         # Add contour configs
         configs['contour'] = __get_contour_configs(mode=mode)
