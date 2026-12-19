@@ -3,7 +3,7 @@ import numpy as np
 import functools
 import jax.numpy as jnp
 import jax
-from numpyro.diagnostics import gelman_rubin, effective_sample_size
+from numpyro.diagnostics import split_gelman_rubin as gelman_rubin, effective_sample_size
 from numpyro.infer import MCMC, BarkerMH
 import time
 import itertools
@@ -47,6 +47,7 @@ class BayesianEstimators:
         R_hat_evaluation_step_mcmc,
         R_hat_persistance_mcmc,
         R_hat_minimum_burn_in_mcmc,
+        ESS_min_mcmc,
         auto_adjust_exploration_var_mcmc,
         progress_bar_mcmc,
         target_accept_prob_mcmc,
@@ -70,6 +71,7 @@ class BayesianEstimators:
             'R_hat_evaluation_step': R_hat_evaluation_step_mcmc,
             'R_hat_persistance': R_hat_persistance_mcmc,
             'R_hat_minimum_burn_in': R_hat_minimum_burn_in_mcmc,
+            'ESS_min': ESS_min_mcmc,
             'auto_adjust_exploration_var':auto_adjust_exploration_var_mcmc,
             'progress_bar': progress_bar_mcmc,
             'target_accept_prob':target_accept_prob_mcmc
@@ -113,6 +115,7 @@ class BayesianEstimators:
             parallel_chains=mmse_configs['parallel_chains'],
             max_it=mmse_configs['max_it'],
             R_hat_thresh=mmse_configs['R_hat_thresh'],
+            ESS_min=mmse_configs['ESS_min'],
             R_hat_evaluation_step=mmse_configs['R_hat_evaluation_step'],
             R_hat_persistance=mmse_configs['R_hat_persistance'],
             R_hat_minimum_burn_in=mmse_configs['R_hat_minimum_burn_in'],
@@ -238,6 +241,10 @@ class MAPGradientAscentEstimator:
                 y=B@x
                 g = source_pdf_derivative(y)/source_pdf(y)
                 deltaB = deltaB + g@x.T
+
+                # Normalize gradient, if so specified
+                if self.normalize_posterior:
+                    deltaB = deltaB / NOBS
 
                 # Atualização de matriz de separação B
                 B = B + learning_rate*deltaB
@@ -736,6 +743,7 @@ class MMSEBarkerMHEstimator:
         parallel_chains,
         max_it,
         R_hat_thresh=1.01,
+        ESS_min=0,
         R_hat_evaluation_step=100,
         R_hat_persistance=5,
         R_hat_minimum_burn_in=1000,
@@ -756,6 +764,7 @@ class MMSEBarkerMHEstimator:
             exploration_var=exploration_var
         )
         self.R_hat_thresh=R_hat_thresh
+        self.ESS_min=ESS_min
         self.parallel_chains=parallel_chains
         self.max_it=max_it
         self.n_samples_per_chain = n_samples//parallel_chains
@@ -797,7 +806,7 @@ class MMSEBarkerMHEstimator:
             step_size=self.step_size,
             adapt_step_size=self.auto_adjust_exploration_var,
             adapt_mass_matrix=self.auto_adjust_exploration_var,
-            dense_mass=False,
+            dense_mass=True,
             target_accept_prob=self.target_accept_prob   # asymptotically optimal for the Barker proposal
         )
 
@@ -947,7 +956,7 @@ class MMSEBarkerMHEstimator:
             it
         ):
             """
-                Evaluates R-hat coefficient-wise across chains, on the last
+                Evaluates R-hat and ESS coefficient-wise across chains, on the last
                 `n_samples_per_chain` draws of each chain.
             """
             window = np.array([
@@ -972,33 +981,40 @@ class MMSEBarkerMHEstimator:
             diagnostics_df,
             it
         ):
-            # Evaluate persistance
-            # if (diagnostics_df.shape[0] < self.R_hat_persistance):
-            #     stop=False
-            # If at least R_hat_persistance evaluations held:
-            # else:
-            if it < self.max_it:
-                if it > self.n_samples_per_chain + self.R_hat_minimum_burn_in + (self.R_hat_persistance - 1) * self.R_hat_evaluation_step:
-                    # Evaluate if all R_hats converged for R_hat_persistance evaluations
-                    R_hat_cols = [c for c in diagnostics_df.columns if 'r_hat' in c]
-                    if np.all(
-                        diagnostics_df[
-                            R_hat_cols
-                        ].values[-self.R_hat_persistance:,:] < self.R_hat_thresh
-                    ):
-                        stop=True
-                        self.converged=True
-                    else:
-                        stop=False
-                else:
-                    stop=False
-            # Evaluate maximum iterations
+            # Minimum iteration at which convergence may be declared: the final
+            # window (last n_samples_per_chain draws) must exclude warm-up, and
+            # R_hat_persistance evaluations must lie inside that range
+            eligible = it > (
+                self.n_samples_per_chain
+                + self.R_hat_minimum_burn_in
+                + (self.R_hat_persistance - 1) * self.R_hat_evaluation_step
+            )
+
+            # R-hat columns of the last R_hat_persistance evaluations
+            R_hat_cols = [c for c in diagnostics_df.columns if 'r_hat' in c]
+            recent_R_hats = diagnostics_df[R_hat_cols].values[-self.R_hat_persistance:, :]
+
+            # ESS columns of the last R_hat_persistance evaluations
+            ESS_cols = [c for c in diagnostics_df.columns if 'ess' in c]
+            recent_ESS = diagnostics_df[ESS_cols].values[-self.R_hat_persistance:, :]
+
+            # Convergence is checked first, so that convergence reached exactly
+            # at the last allowed evaluation (it == max_it) is not discarded
+            if eligible and np.all(recent_R_hats < self.R_hat_thresh) and np.all(recent_ESS >= self.ESS_min):
+                stop = True
+                self.converged = True
+            # Maximum iterations reached without convergence
+            elif it >= self.max_it:
+                stop = True
+                self.converged = False
+            # Keep sampling
             else:
-                stop=True
-                self.converged=False
+                stop = False
+
             # Increment iteration
             if not stop:
                 it += self.R_hat_evaluation_step
+
             return stop, it
 
         def __parse_MCMC_results(

@@ -107,7 +107,7 @@ class DiscreteExperimentExecutor:
         seed = self.cfg['general']['seed']
 
         # Initialize random seeds
-        seeds = [seed + x for x in range(n_realizations)]
+        seeds = [seed + (seed//10)*x for x in range(n_realizations)]
         
         # Initialize dict to keep signals
         signals = {}
@@ -116,12 +116,14 @@ class DiscreteExperimentExecutor:
         for r in range(n_realizations):
             realization = {}
             # Generate sources for each specified configuration
-            for s_name, s_obj in self.cfg['sim']['sources'].items():
+            for i, (s_name, s_obj) in enumerate(
+                self.cfg['sim']['sources'].items()
+            ):
                 # Get source realization
                 s = s_obj.get_realization(
                     nsources=n_sources,
                     nobs=n_obs,
-                    seed=seeds[r]
+                    seed=seeds[r]+i
                 )
                 # Get mixtures
                 x = A@s
@@ -165,6 +167,7 @@ class DiscreteExperimentExecutor:
                 parallel_chains_mcmc=self.cfg['mcmc']['parallel_chains'],
                 max_it_mcmc=self.cfg['mcmc']['max_it'],
                 R_hat_thresh_mcmc=self.cfg['mcmc']['R_hat_thresh'],
+                ESS_min_mcmc=self.cfg['mcmc']['ESS_min'],
                 R_hat_evaluation_step_mcmc=self.cfg['mcmc']['R_hat_evaluation_step'],
                 R_hat_persistance_mcmc=self.cfg['mcmc']['R_hat_persistance'],
                 R_hat_minimum_burn_in_mcmc=self.cfg['mcmc']['R_hat_minimum_burn_in'],
@@ -472,9 +475,7 @@ class DiscreteExperimentExecutor:
                 # Save to object attribute
                 self.cfg['sim']['test_cases'][test_case] = test_case_cfgs
 
-        # Starting points from Gaussian Mixture Model analysis
         elif self.cfg['initialization']['strategy'] == 'gmm':
-            np.random.seed(10*seed)
             # Path for starting points
             gmm_means_path = self.cfg['general']['base_output_path'] / '{}/{}.pkl'.format(
                 self.cfg['initialization']['starting_value_experiment'],
@@ -485,23 +486,23 @@ class DiscreteExperimentExecutor:
             with (gmm_means_path).open('rb') as f:
                 gmm_means = dill.load(f)
 
-            iterable = self.cfg['sim']['test_cases'].items()
-            for test_case, test_case_cfgs in iterable:
-                # Starting point for map is gaussian mean
-                map_initial_condition = gmm_means[test_case]
+            for test_case, test_case_cfgs in self.cfg['sim']['test_cases'].items():
+                test_case_cfgs['initial_conditions'] = {}
+                for r in range(self.cfg['general']['n_realizations']):
+                    # One seed per realization (same convention as the 'random' strategy)
+                    np.random.seed(10*seed + r)
 
-                # Starting points for mmse are random points around gaussian mean
-                mmse_initial_condition = np.asarray([
-                    gmm_means[test_case] + self.cfg['mcmc']['starting_distribution']() for _ in range(self.cfg['mcmc']['parallel_chains'])
-                ])
+                    # MMSE: random points around the gaussian mean
+                    mmse_initial_condition = np.asarray([
+                        gmm_means[test_case] + self.cfg['mcmc']['starting_distribution']()
+                        for _ in range(self.cfg['mcmc']['parallel_chains'])
+                    ])
 
-                # Save to dict
-                test_case_cfgs['initial_conditions'] = {
-                    'map': [map_initial_condition],
-                    'mmse': mmse_initial_condition,
-                }
+                    test_case_cfgs['initial_conditions'][str(r)] = {
+                        'map': [gmm_means[test_case]],   # MAP still starts at the gaussian mean
+                        'mmse': mmse_initial_condition,
+                    }
 
-                # Save to object attribute
                 self.cfg['sim']['test_cases'][test_case] = test_case_cfgs
 
         
@@ -623,11 +624,8 @@ class DiscreteExperimentExecutor:
                 x = realization_cfgs[test_case_source]['x']
                 
                 # Retrieve initial conditions
-                if self.cfg['initialization']['strategy']=='random':
-                    initial_conditions_r = test_case_cfgs['initial_conditions'][str(realization_name)]
-                if self.cfg['initialization']['strategy']=='gmm':
-                    initial_conditions_r = test_case_cfgs['initial_conditions']
-
+                initial_conditions_r = test_case_cfgs['initial_conditions'][str(realization_name)]
+                
                 # Retrieve function for executing bayesian estimators 
                 bayesian_estimators_fn = test_case_cfgs['bayesian_estimators_fn']
 
@@ -828,7 +826,8 @@ class DiscreteExperimentParser:
     def __init__(
         self,
         experiment_dir,
-        filter_converged=True
+        filter_converged=True,
+        max_log_rows=10000
     ):
         # Save experiment dir
         self.experiment_dir = experiment_dir
@@ -850,6 +849,8 @@ class DiscreteExperimentParser:
         }
 
         self.filter_converged=filter_converged
+
+        self.max_log_rows=max_log_rows
 
 
     def __read_execution_configs(self):
@@ -986,6 +987,22 @@ class DiscreteExperimentParser:
 
             # Get convergence flag
             converged = len(logs) < self.execution_config['map']['max_it']
+
+            # Thin logs to at most self.max_log_rows rows (always keep the last one) and drop unused column
+            logs = logs.drop(
+                columns=['gradient'],
+                errors='ignore'
+            )
+            if len(logs) > self.max_log_rows:
+                stride = int(
+                    np.ceil(len(logs)/self.max_log_rows)
+                )
+                idx = np.unique(
+                    np.r_[np.arange(0, len(logs), stride), len(logs) - 1]
+                )
+                logs = logs.iloc[idx].reset_index(
+                    drop=True
+                )
 
             return B_est_map, map_error_norm, s_est_map, s_est_error_norm, logs, converged
         
@@ -1276,18 +1293,76 @@ class DiscreteExperimentParser:
             } for t in test_cases
         }
 
+                # Convergence summary: why realizations were dropped
+        rows = []
+        for res in realizations_results:
+            for t in test_cases:
+                rows.append({
+                    'realization': res['realization'],
+                    'test_case': t,
+                    'mmse_converged': bool(res[t]['mmse']['converged']),
+                    'map_converged': bool(res[t]['map']['converged'])
+                })
+        convergence_df = pd.DataFrame(rows)
+        not_mmse = np.logical_not(convergence_df.mmse_converged)
+        not_map = np.logical_not(convergence_df.map_converged)
+        convergence_df['mmse_only'] = not_mmse & convergence_df.map_converged
+        convergence_df['map_only'] = convergence_df.mmse_converged & not_map
+        convergence_df['both'] = not_mmse & not_map
+
+        # Per test case: number of realizations that failed in each estimator
+        self.convergence_per_case = convergence_df.groupby('test_case', sort=False).agg(
+            mmse_failed=('mmse_converged', lambda c: int(np.logical_not(c).sum())),
+            map_failed=('map_converged', lambda c: int(np.logical_not(c).sum())),
+            mmse_only=('mmse_only', 'sum'),
+            map_only=('map_only', 'sum'),
+            both=('both', 'sum')
+        )
+
+        # Per realization: failed in at least one test case
+        per_real = convergence_df.groupby(
+            'realization', 
+            sort=False
+        )[[
+            'mmse_converged',
+            'map_converged'
+        ]].all()
+        mmse_fail = np.logical_not(per_real.mmse_converged)
+        map_fail = np.logical_not(per_real.map_converged)
+
+        self.convergence_overall = pd.Series({
+            'finished': len(per_real),
+            'mmse_failed (any case)': int(mmse_fail.sum()),
+            'map_failed (any case)': int(map_fail.sum()),
+            'both_failed (any case)': int((mmse_fail & map_fail).sum()),
+            'converged (all cases)': int((per_real.mmse_converged & per_real.map_converged).sum())
+        })
+        self.convergence_df = convergence_df
+
+        if verbose:
+            print(self.convergence_per_case)
+            print(self.convergence_overall)
+
         # Overall convergence in realizations
         self.converged_realizations = np.asarray(
             list(set.intersection(*converged.values()))
         )
 
         # Filter
-        self.effective_realizations = self.finished_realizations
+        self.effective_realizations = len(self.finished_realizations)
         if self.filter_converged:
+            n_finished = len(realizations_results)
             realizations_results =  [r for r in realizations_results if r['realization'] in self.converged_realizations]
             self.effective_realizations = len(self.converged_realizations)
+
+            # Non-converged realizations by cause (failed in at least one test case)
             print('#'*100)
+            print('Finished realizations: {}'.format(n_finished))
             print('Converged realizations: {}'.format(len(realizations_results)))
+            print('Non-converged realizations: {}'.format(n_finished - len(realizations_results)))
+            print('    MMSE only: {}'.format(int((mmse_fail & np.logical_not(map_fail)).sum())))
+            print('    MAP only: {}'.format(int((map_fail & np.logical_not(mmse_fail)).sum())))
+            print('    MMSE and MAP: {}'.format(int((mmse_fail & map_fail).sum())))
             print('#'*100)
 
 
@@ -1874,7 +1949,6 @@ class ContinuousExperimentParser:
         self.diagnostics_fields = [
             'merged_baseline_samples',
             'raw_baseline_samples',
-            'mcmc',
             'cutoff_idx',
             'cutoff_value',
             'sigma'
@@ -2244,6 +2318,7 @@ class ContinuousExperimentParser:
                             parsed_results[s]['prior_variation'][prior_variation]['khat_ok'].append(pv.get('khat_ok'))
                             parsed_results[s]['prior_variation'][prior_variation]['params'].append(pv['params'])
                             parsed_results[s]['prior_variation'][prior_variation]['k_hat'].append(pv['k_hat'])
+                            parsed_results[s]['prior_variation'][prior_variation]['mcmc_converged'].append(pv['mcmc']['converged'])
                             if self.load_signals:
                                 parsed_results[s]['prior_variation'][prior_variation]['s'].append(pv['s'])
                                 parsed_results[s]['prior_variation'][prior_variation]['x'].append(pv['x'])
@@ -2252,7 +2327,6 @@ class ContinuousExperimentParser:
                                 parsed_results[s]['prior_variation'][prior_variation]['merged_baseline_samples'].append(pv['merged_baseline_samples'])
                                 parsed_results[s]['prior_variation'][prior_variation]['mcmc_diagnostics'].append(pv['mcmc']['diagnostics'])
                                 parsed_results[s]['prior_variation'][prior_variation]['mcmc_logs'].append(pv['mcmc']['logs'])
-                                parsed_results[s]['prior_variation'][prior_variation]['mcmc_converged'].append(pv['mcmc']['converged'])
                                 parsed_results[s]['prior_variation'][prior_variation]['cutoff_idx'].append(pv['cutoff_idx'])
                                 parsed_results[s]['prior_variation'][prior_variation]['cutoff_value'].append(pv['cutoff_value'])
                                 parsed_results[s]['prior_variation'][prior_variation]['sigma'].append(pv['sigma'])
@@ -2280,6 +2354,7 @@ class ContinuousExperimentParser:
                             parsed_results[s]['source_model_variation'][source_model_variation]['khat_ok'].append(smv.get('khat_ok'))
                             parsed_results[s]['source_model_variation'][source_model_variation]['params'].append(smv['params'])
                             parsed_results[s]['source_model_variation'][source_model_variation]['k_hat'].append(smv['k_hat'])
+                            parsed_results[s]['source_model_variation'][source_model_variation]['mcmc_converged'].append(smv['mcmc']['converged'])
                             if self.load_signals:
                                 parsed_results[s]['source_model_variation'][source_model_variation]['s'].append(smv['s'])
                                 parsed_results[s]['source_model_variation'][source_model_variation]['x'].append(smv['x'])
@@ -2288,7 +2363,6 @@ class ContinuousExperimentParser:
                                 parsed_results[s]['source_model_variation'][source_model_variation]['merged_baseline_samples'].append(smv['merged_baseline_samples'])
                                 parsed_results[s]['source_model_variation'][source_model_variation]['mcmc_diagnostics'].append(smv['mcmc']['diagnostics'])
                                 parsed_results[s]['source_model_variation'][source_model_variation]['mcmc_logs'].append(smv['mcmc']['logs'])
-                                parsed_results[s]['source_model_variation'][source_model_variation]['mcmc_converged'].append(smv['mcmc']['converged'])
                                 parsed_results[s]['source_model_variation'][source_model_variation]['cutoff_idx'].append(smv['cutoff_idx'])
                                 parsed_results[s]['source_model_variation'][source_model_variation]['cutoff_value'].append(smv['cutoff_value'])
                                 parsed_results[s]['source_model_variation'][source_model_variation]['sigma'].append(smv['sigma'])

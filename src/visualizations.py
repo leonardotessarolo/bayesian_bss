@@ -316,20 +316,26 @@ class VisualizationUtilities:
             ]
             test_case_diagnostics = pd.DataFrame([
                 {
-                    c: df.iloc[-1,:][c] for c in diag_columns
-                } for df in test_case_results['mmse']['diagnostics']
+                    'realization': r,
+                    **{c: df.iloc[-1][c] for c in diag_columns}
+                } for r, df in zip(
+                    test_case_results['realization'],
+                    test_case_results['mmse']['diagnostics']
+                )
             ]).melt(
+                id_vars='realization',
                 value_vars=diag_columns,
                 var_name='coefficient',
                 value_name=diag
             )
             test_case_diagnostics['test_case'] = test_case
             test_case_diagnostics['coefficient'] = test_case_diagnostics['coefficient'].str.slice(-4)
-            test_case_diagnostics = test_case_diagnostics[[
-                'test_case', 'coefficient', diag
+            return test_case_diagnostics[[
+                'test_case',
+                'realization',
+                'coefficient',
+                diag
             ]]
-
-            return test_case_diagnostics
             
         plt.rc(
             'legend',
@@ -364,18 +370,16 @@ class VisualizationUtilities:
                 ) for d in ['r_hat', 'ess']
             ]
 
-            # Merge diagnostics dataframes
+            # Merge diagnostics dataframes (one row per realization and coefficient)
             diagnostics_df = diagnostics[0].merge(
                 diagnostics[-1],
-                on=['test_case', 'coefficient']
+                on=['test_case', 'realization', 'coefficient']
             )
-            
+
             plot_df = pd.concat(
-                [
-                    plot_df,
-                    diagnostics_df
-                ],
-                axis=0
+                [plot_df, diagnostics_df],
+                axis=0,
+                ignore_index=True
             )
 
             
@@ -396,100 +400,297 @@ class VisualizationUtilities:
             ess_median=('ess', 'median'),
         )
 
-        # Create plot
-        fig, (ax1, ax2) = plt.subplots(
-            nrows=2, ncols=1,
-            figsize=(20,15)
-        )
-        if log_scale:
-            ax1.set_yscale('log')
-            ax2.set_yscale('log')
-
-        # Plot horizontal line at 1
-        ax1.axhline(
-            1,
-            color='lightgray',
-            linestyle='--'
-        )
-
-        # Plot horizontal line at r-hat thresh
-        ax1.axhline(
-            parser.execution_config['mcmc']['R_hat_thresh'],
-            color='lightgray',
-            linestyle='--'
-        )
-
-        sns.boxplot(
-            data=plot_df,
-            x='test_case',
-            y='r_hat',
-            hue='coefficient',
-            color=box_color,
-            whis=whis_lims,
-            width=.7,
-            showfliers=False,
-            ax=ax1
-        )
-        ax1.set_ylabel(
-            r'$\widehat{R}$'
-        )
-
-        sns.boxplot(
-            data=plot_df,
-            x='test_case',
-            y='ess',
-            hue='coefficient',
-            color=box_color,
-            whis=whis_lims,
-            width=.7,
-            showfliers=False,
-            ax=ax2
-        )
-        ax2.set_ylabel(
-            r'$ESS$'
-        )
-        for spine in ['bottom', 'top', 'left', 'right']:
-            ax1.spines[spine].set_color('black')
-            ax2.spines[spine].set_color('black')
-        
-        ax1.set_xlabel(
-            'Caso de Teste'
-        )
-        ax2.set_xlabel(
-            'Caso de Teste'
-        )
-        
-        
-        # Plot vertical lines
-        [
-            ax1.axvline(
-                x+.5,
-                color='lightgray',
-                linestyle='--'
-            ) for x in ax1.get_xticks()
-        ]
-        [
-            ax2.axvline(
-                x+.5,
-                color='lightgray',
-                linestyle='--'
-            ) for x in ax2.get_xticks()
-        ]
-
-        
-    
-        # Save figure, if so specified
-        if save_dir is not None:
-            fig.savefig(
-                str(
-                    (save_dir / '{}.png'.format(save_name if save_name is not None else 'mcmc_diagnostics_boxplots'))
-                ),
-                bbox_inches='tight'
+        def __plot_diagnostic(
+            diag,
+            ylabel,
+            thresholds,
+            file_prefix
+        ):
+            """
+                Boxplot of one diagnostic (r_hat or ess) per test case and coefficient,
+                in its own figure, saved as <file_prefix>_<save_name>.png
+            """
+            fig, ax = plt.subplots(
+                nrows=1, ncols=1,
+                figsize=(20,7.5)
             )
-            
+            if log_scale:
+                ax.set_yscale('log')
+
+            # Horizontal reference lines (e.g. 1 and R-hat threshold, or ESS minimum)
+            for thresh in thresholds:
+                ax.axhline(
+                    thresh,
+                    color='black',
+                    linestyle='--'
+                )
+
+            sns.boxplot(
+                data=plot_df,
+                x='test_case',
+                y=diag,
+                hue='coefficient',
+                palette='dark:{}'.format(box_color),
+                whis=whis_lims,
+                width=.7,
+                showfliers=False,
+                ax=ax
+            )
+            ax.set_ylabel(ylabel)
+            ax.set_xlabel('Caso de Teste')
+
+            for spine in ['bottom', 'top', 'left', 'right']:
+                ax.spines[spine].set_color('black')
+
+            # Vertical lines between test cases
+            for x in ax.get_xticks():
+                ax.axvline(
+                    x+.5,
+                    color='lightgray',
+                    linestyle='--'
+                )
+
+            # Save figure, if so specified
+            if save_dir is not None:
+                fig.savefig(
+                    str(
+                        save_dir / '{}_{}.png'.format(
+                            file_prefix,
+                            save_name if save_name is not None else 'mcmc_diagnostics_boxplots'
+                        )
+                    ),
+                    bbox_inches='tight'
+                )
+
+            return fig, ax
+
+        # R-hat figure
+        __plot_diagnostic(
+            diag='r_hat',
+            ylabel=r'$\widehat{R}$',
+            thresholds=[1, parser.execution_config['mcmc']['R_hat_thresh']],
+            file_prefix='r_hat'
+        )
+
+        # ESS figure
+        __plot_diagnostic(
+            diag='ess',
+            ylabel=r'$ESS$',
+            thresholds=[parser.execution_config['mcmc']['ESS_min']],
+            file_prefix='ess'
+        )
+
         # Calculate statistics, if so specified
         if return_stats:
                 return stats_df
+        
+    # @staticmethod
+    # def mcmc_diagnostics_analysis(
+    #     parser,
+    #     test_cases=None,
+    #     return_stats=True,
+    #     whis_lims=(5,95),
+    #     box_color='gray',
+    #     log_scale=False,
+    #     save_dir=None,
+    #     save_name=None,
+    #     label_size=20,
+    #     legend_size=20,
+    # ):
+    #     def __get_diagnostic(
+    #         diag,
+    #         test_case,
+    #         test_case_results
+    #     ):
+    #         diag_columns = [
+    #             c for c in test_case_results['mmse']['diagnostics'][0].columns if diag in c
+    #         ]
+    #         test_case_diagnostics = pd.DataFrame([
+    #             {
+    #                 'realization': r,
+    #                 **{c: df.iloc[-1][c] for c in diag_columns}
+    #             } for r, df in zip(
+    #                 test_case_results['realization'],
+    #                 test_case_results['mmse']['diagnostics']
+    #             )
+    #         ]).melt(
+    #             id_vars='realization',
+    #             value_vars=diag_columns,
+    #             var_name='coefficient',
+    #             value_name=diag
+    #         )
+    #         test_case_diagnostics['test_case'] = test_case
+    #         test_case_diagnostics['coefficient'] = test_case_diagnostics['coefficient'].str.slice(-4)
+    #         return test_case_diagnostics[[
+    #             'test_case',
+    #             'realization',
+    #             'coefficient',
+    #             diag
+    #         ]]
+            
+    #     plt.rc(
+    #         'legend',
+    #         fontsize=legend_size,
+    #         title_fontsize=legend_size
+    #     )
+
+    #     plt.rcParams['axes.facecolor'] = 'white'
+    #     plt.rcParams['savefig.facecolor'] = 'white'
+
+    #     plt.rc('axes', labelsize=label_size)
+    #     plt.rc('xtick', labelsize=label_size)
+    #     plt.rc('ytick', labelsize=label_size)
+
+    #     # Filter out desired test cases, if so specified
+    #     parsed_results = parser.parsed_results
+        
+    #     if test_cases is not None:
+    #         parsed_results = {
+    #             k: v for k, v in parser.parsed_results.items() if k in test_cases
+    #         }
+        
+    #     # Loop over test cases and extract last R-hat/ESS value
+    #     plot_df = pd.DataFrame()
+    #     for test_case, test_case_results in parsed_results.items():
+    #         # Get diagnostics
+    #         diagnostics = [
+    #             __get_diagnostic(
+    #                 diag=d,
+    #                 test_case=test_case,
+    #                 test_case_results=test_case_results
+    #             ) for d in ['r_hat', 'ess']
+    #         ]
+
+    #         # Merge diagnostics dataframes (one row per realization and coefficient)
+    #         diagnostics_df = diagnostics[0].merge(
+    #             diagnostics[-1],
+    #             on=['test_case', 'realization', 'coefficient']
+    #         )
+
+    #         plot_df = pd.concat(
+    #             [plot_df, diagnostics_df],
+    #             axis=0,
+    #             ignore_index=True
+    #         )
+
+            
+    #     # Calculate stats_df
+    #     stats_df = plot_df.groupby(
+    #         by=['test_case','coefficient'],
+    #         as_index=False
+    #     ).agg(
+    #         r_hat_mean=('r_hat', 'mean'),
+    #         r_hat_std=('r_hat', 'std'),
+    #         r_hat_min=('r_hat', 'min'),
+    #         r_hat_max=('r_hat', 'max'),
+    #         r_hat_median=('r_hat', 'median'),
+    #         ess_mean=('ess', 'mean'),
+    #         ess_std=('ess', 'std'),
+    #         ess_min=('ess', 'min'),
+    #         ess_max=('ess', 'max'),
+    #         ess_median=('ess', 'median'),
+    #     )
+
+    #     # Create plot
+    #     fig, (ax1, ax2) = plt.subplots(
+    #         nrows=2, ncols=1,
+    #         figsize=(20,15)
+    #     )
+    #     if log_scale:
+    #         ax1.set_yscale('log')
+    #         ax2.set_yscale('log')
+
+    #     # Plot horizontal line at 1
+    #     ax1.axhline(
+    #         1,
+    #         color='lightgray',
+    #         linestyle='--'
+    #     )
+    #     # Plot horizontal line at ESS threshold
+    #     ax2.axhline(
+    #         parser.execution_config['mcmc']['ESS_min'],
+    #         color='lightgray',
+    #         linestyle='--'
+    #     )
+
+    #     # Plot horizontal line at r-hat thresh
+    #     ax1.axhline(
+    #         parser.execution_config['mcmc']['R_hat_thresh'],
+    #         color='lightgray',
+    #         linestyle='--'
+    #     )
+
+    #     sns.boxplot(
+    #         data=plot_df,
+    #         x='test_case',
+    #         y='r_hat',
+    #         hue='coefficient',
+    #         color=box_color,
+    #         whis=whis_lims,
+    #         width=.7,
+    #         showfliers=False,
+    #         ax=ax1
+    #     )
+    #     ax1.set_ylabel(
+    #         r'$\widehat{R}$'
+    #     )
+
+    #     sns.boxplot(
+    #         data=plot_df,
+    #         x='test_case',
+    #         y='ess',
+    #         hue='coefficient',
+    #         color=box_color,
+    #         whis=whis_lims,
+    #         width=.7,
+    #         showfliers=False,
+    #         ax=ax2
+    #     )
+    #     ax2.set_ylabel(
+    #         r'$ESS$'
+    #     )
+    #     for spine in ['bottom', 'top', 'left', 'right']:
+    #         ax1.spines[spine].set_color('black')
+    #         ax2.spines[spine].set_color('black')
+        
+    #     ax1.set_xlabel(
+    #         'Caso de Teste'
+    #     )
+    #     ax2.set_xlabel(
+    #         'Caso de Teste'
+    #     )
+        
+        
+    #     # Plot vertical lines
+    #     [
+    #         ax1.axvline(
+    #             x+.5,
+    #             color='lightgray',
+    #             linestyle='--'
+    #         ) for x in ax1.get_xticks()
+    #     ]
+    #     [
+    #         ax2.axvline(
+    #             x+.5,
+    #             color='lightgray',
+    #             linestyle='--'
+    #         ) for x in ax2.get_xticks()
+    #     ]
+
+        
+    
+    #     # Save figure, if so specified
+    #     if save_dir is not None:
+    #         fig.savefig(
+    #             str(
+    #                 (save_dir / '{}.png'.format(save_name if save_name is not None else 'mcmc_diagnostics_boxplots'))
+    #             ),
+    #             bbox_inches='tight'
+    #         )
+            
+    #     # Calculate statistics, if so specified
+    #     if return_stats:
+    #             return stats_df
     
     @staticmethod
     def mcmc_trace_plots(
@@ -657,8 +858,12 @@ class VisualizationUtilities:
     def gradient_ascent_posteriori_evolutions(
         parser,
         test_cases=None,
+        true_values=None,
+        y_label=None,
         save_dir=None,
         save_name=None,
+        title=True,
+        xlims=None,
         label_size=20,
         legend_size=20,
     ):
@@ -683,30 +888,44 @@ class VisualizationUtilities:
                 k: v for k, v in parser.parsed_results.items() if k in test_cases
             }
         
-        
         for test_case, test_case_results in parsed_results.items():
             fig, ax = plt.subplots(
                 nrows=1, ncols=1,
                 figsize=(20,7)
             )
-            fig.suptitle(
-                test_case,
-                fontsize=label_size
-            )
+            if title:
+                ax.title(
+                    test_case,
+                    fontsize=label_size
+                )
             ax.set_xlabel(
                 'iteration',
                 fontsize=label_size
             )
             ax.set_ylabel(
-                'normalized log-posterior',
+                'normalized log-posterior' if y_label is None else y_label,
                 fontsize=label_size
             )
+            if xlims is not None:
+                ax.set_xlim(
+                    left=xlims[0],
+                    right=xlims[-1]
+                )
+
             for logs in test_case_results['map']['logs']:
                 ax.plot(
                     logs.iteration.values,
                     logs.log_posterior.values,
-                    linewidth=.5,
+                    linewidth=1,
                     color='cornflowerblue'
+                )
+
+            if true_values is not None:
+                ax.axhline(
+                    true_values[test_case],
+                    linewidth=2,
+                    color='black',
+                    linestyle='--'
                 )
 
             # Save figure, if so specified
@@ -718,6 +937,7 @@ class VisualizationUtilities:
                     bbox_inches='tight'
                 )
 
+
     @staticmethod
     def plot_recovery_errors_map_mmse(
         parser,
@@ -725,6 +945,8 @@ class VisualizationUtilities:
         test_cases=None,
         return_stats=True,
         whis_lims=(5,95),
+        plot_grid_errors=False,
+        boxplots_colormap='Greys',
         palette=None,
         estimate_types=('map', 'mmse'),
         legend_location=None,
@@ -735,7 +957,13 @@ class VisualizationUtilities:
     ):
         """
             Boxplots dos erros de recuperação (error_type = 'B_errors' ou 's_errors') por caso de teste,
-            com as caixas de MAP e MMSE lado a lado (seaborn `hue`).
+            com as caixas de MAP e MMSE (e, opcionalmente, da grade (u,v)) lado a lado (seaborn `hue`).
+
+            plot_grid_errors: se True, inclui os erros do máximo da grade (u,v) como terceira caixa.
+            boxplots_colormap: nome (str) ou objeto Colormap do matplotlib. As cores de MAP, MMSE e
+                grade são tomadas nas posições 0.1, 0.5 e 0.9 do colormap, nessa ordem
+                (fixas por estimador, para manter as cores iguais entre figuras).
+            palette: se informado, sobrepõe boxplots_colormap (mantido por compatibilidade).
         """
         plt.rc(
             'legend',
@@ -747,9 +975,20 @@ class VisualizationUtilities:
         plt.rc('axes', labelsize=label_size)
         plt.rc('xtick', labelsize=label_size)
         plt.rc('ytick', labelsize=label_size)
+        # Estimadores a plotar (grade como terceira coluna, se pedido)
+        estimate_types = list(estimate_types)
+        if plot_grid_errors and 'posteriori_grid' not in estimate_types:
+            estimate_types.append('posteriori_grid')
         # Rótulos exibidos na legenda
-        estimate_labels = {'map': 'MAP', 'mmse': 'MMSE'}
+        estimate_labels = {'map': 'MAP', 'mmse': 'MMSE', 'posteriori_grid': 'Grade'}
         hue_order = [estimate_labels[e] for e in estimate_types]
+        # Cores: posições 0.1, 0.5 e 0.9 do colormap para MAP, MMSE e grade
+        if palette is None:
+            cmap = plt.get_cmap(boxplots_colormap) if isinstance(boxplots_colormap, str) else boxplots_colormap
+            cmap_positions = {'map': 0.1, 'mmse': 0.5, 'posteriori_grid': 0.9}
+            palette = {
+                estimate_labels[e]: to_hex(cmap(cmap_positions[e])) for e in estimate_types
+            }
         # Filter out desired test cases, if so specified
         parsed_results = parser.parsed_results
         if test_cases is not None:
@@ -795,6 +1034,8 @@ class VisualizationUtilities:
             color='lightgray',
             linestyle='--'
         )
+        # Contornos pretos, para que caixas claras (ex.: 0.1 em 'Greys') continuem visíveis
+        line_props = {'color': 'black'}
         sns.boxplot(
             data=plot_df.rename(
                 columns={'estimate_type': 'Tipo de Estimativa'}
@@ -806,10 +1047,22 @@ class VisualizationUtilities:
             order=list(parsed_results.keys()),
             palette=palette,
             whis=whis_lims,
-            width=.7,
+            width=.7 if len(estimate_types) < 3 else .8,
             showfliers=False,
+            boxprops={'edgecolor': 'black'},
+            whiskerprops=line_props,
+            capprops=line_props,
+            medianprops=line_props,
             ax=ax
         )
+        # Mediana branca nas caixas escuras (ex.: 0.9 em 'Greys'), preta nas claras
+        for container in getattr(ax, 'containers', []):
+            if not (hasattr(container, 'boxes') and hasattr(container, 'medians')):
+                continue
+            for box, median in zip(container.boxes, container.medians):
+                r, g, b, _ = box.get_facecolor()
+                luminance = 0.299*r + 0.587*g + 0.114*b
+                median.set_color('white' if luminance < 0.4 else 'black')
         if error_type=='s_errors':
             ax.set_ylabel(
                 r'$\delta_{\bf{S}}(\widehat{\bf{S}})$'
@@ -845,15 +1098,155 @@ class VisualizationUtilities:
         ]
         # Save figure, if so specified
         if save_dir is not None:
+            default_name = 'map_mmse{}_{}_boxplots'.format(
+                '_grid' if plot_grid_errors else '', error_type
+            )
             fig.savefig(
                 str(
-                    (save_dir / '{}.png'.format(save_name if save_name is not None else 'map_mmse_{}_boxplots'.format(error_type)))
+                    (save_dir / '{}.png'.format(save_name if save_name is not None else default_name))
                 ),
                 bbox_inches='tight'
             )
         # Calculate statistics, if so specified
         if return_stats:
             return stats_df
+
+    # @staticmethod
+    # def plot_recovery_errors_map_mmse(
+    #     parser,
+    #     error_type,
+    #     test_cases=None,
+    #     return_stats=True,
+    #     whis_lims=(5,95),
+    #     palette=None,
+    #     estimate_types=('map', 'mmse'),
+    #     legend_location=None,
+    #     save_dir=None,
+    #     save_name=None,
+    #     label_size=20,
+    #     legend_size=20,
+    # ):
+    #     """
+    #         Boxplots dos erros de recuperação (error_type = 'B_errors' ou 's_errors') por caso de teste,
+    #         com as caixas de MAP e MMSE lado a lado (seaborn `hue`).
+    #     """
+    #     plt.rc(
+    #         'legend',
+    #         fontsize=legend_size,
+    #         title_fontsize=legend_size
+    #     )
+    #     plt.rcParams['axes.facecolor'] = 'white'
+    #     plt.rcParams['savefig.facecolor'] = 'white'
+    #     plt.rc('axes', labelsize=label_size)
+    #     plt.rc('xtick', labelsize=label_size)
+    #     plt.rc('ytick', labelsize=label_size)
+    #     # Rótulos exibidos na legenda
+    #     estimate_labels = {'map': 'MAP', 'mmse': 'MMSE'}
+    #     hue_order = [estimate_labels[e] for e in estimate_types]
+    #     # Filter out desired test cases, if so specified
+    #     parsed_results = parser.parsed_results
+    #     if test_cases is not None:
+    #         parsed_results = {
+    #             k: v for k, v in parser.parsed_results.items() if k in test_cases
+    #         }
+    #     # Create dataframe for plotting
+    #     plot_df = pd.DataFrame()
+    #     for test_case, test_case_results in parsed_results.items():
+    #         for estimate_type in estimate_types:
+    #             errors = np.asarray(test_case_results[estimate_type][error_type])
+    #             plot_df = pd.concat(
+    #                 [
+    #                     plot_df,
+    #                     pd.DataFrame(
+    #                         data={
+    #                             'estimate_type': [estimate_labels[estimate_type]]*len(errors),
+    #                             'test_case': [test_case]*len(errors),
+    #                             error_type: errors
+    #                         }
+    #                     )
+    #                 ],
+    #                 axis=0
+    #             ).reset_index(
+    #                 drop=True
+    #             )
+    #     # Calculate stats_df
+    #     stats_df = plot_df.groupby(
+    #         by=['estimate_type','test_case'],
+    #         as_index=False
+    #     ).agg(
+    #         error_mean=(error_type, 'mean'),
+    #         error_std=(error_type, 'std')
+    #     )
+    #     # Create plot
+    #     fig, ax = plt.subplots(
+    #         nrows=1, ncols=1,
+    #         figsize=(20,5)
+    #     )
+    #     # Plot horizontal line at 0
+    #     ax.axhline(
+    #         0,
+    #         color='lightgray',
+    #         linestyle='--'
+    #     )
+    #     sns.boxplot(
+    #         data=plot_df.rename(
+    #             columns={'estimate_type': 'Tipo de Estimativa'}
+    #         ),
+    #         x='test_case',
+    #         y=error_type,
+    #         hue='Tipo de Estimativa',
+    #         hue_order=hue_order,
+    #         order=list(parsed_results.keys()),
+    #         palette=palette,
+    #         whis=whis_lims,
+    #         width=.7,
+    #         showfliers=False,
+    #         ax=ax
+    #     )
+    #     if error_type=='s_errors':
+    #         ax.set_ylabel(
+    #             r'$\delta_{\bf{S}}(\widehat{\bf{S}})$'
+    #         )
+    #     elif error_type=='B_errors':
+    #         ax.set_ylabel(
+    #             r'$\delta_{\bf{B}}(\widehat{\bf{B}})$'
+    #         )
+    #     for spine in ['bottom', 'top', 'left', 'right']:
+    #         ax.spines[spine].set_color('black')
+    #     ax.set_xlabel(
+    #         'Caso de Teste'
+    #     )
+    #     # Legend
+    #     if legend_location is None:
+    #         # Por padrão, legenda acima do gráfico (não sobrepõe as caixas)
+    #         sns.move_legend(
+    #             ax,
+    #             'lower center',
+    #             bbox_to_anchor=(0.5, 1.0),
+    #             ncol=len(estimate_types),
+    #             frameon=False
+    #         )
+    #     else:
+    #         sns.move_legend(ax, legend_location)
+    #     # Plot vertical lines
+    #     [
+    #         ax.axvline(
+    #             x+.5,
+    #             color='lightgray',
+    #             linestyle='--'
+    #         ) for x in ax.get_xticks()
+    #     ]
+    #     # Save figure, if so specified
+    #     if save_dir is not None:
+    #         fig.savefig(
+    #             str(
+    #                 (save_dir / '{}.png'.format(save_name if save_name is not None else 'map_mmse_{}_boxplots'.format(error_type)))
+    #             ),
+    #             bbox_inches='tight'
+    #         )
+    #     # Calculate statistics, if so specified
+    #     if return_stats:
+    #         return stats_df
 
 
 
@@ -2010,6 +2403,216 @@ class VisualizationUtilities:
                 'kurt'
             ]
         ]
+
+
+    @staticmethod
+    def scale_crosstalk_analysis(
+        parser,
+        analysis_type,
+        param_type,
+        sources=None,
+        A=None,
+        product_order='BA',
+        only_converged=False,
+        cmap='magma',
+        log_x=False,
+        label_size=20,
+        legend_size=20,
+        save_dir=None,
+        save_name=None,
+        param_name=None,
+        ci_prob=0.95,
+        n_sems=None,
+        return_stats=False
+    ):
+        """
+            Sistema global C = B_hat A ao longo de uma varredura de parâmetro.
+            Para cada realização r e ponto da varredura p, B_hat[r,p] é a média a posteriori
+            (param_results['means']) e C[r,p] = B_hat[r,p] @ A, com A = matriz de mistura
+            verdadeira (parser.execution_config['general']['A'], salvo se A for informado).
+            Um subplot por coeficiente c_ij; uma cor por fonte (r_s).
+            Linha sólida grossa: média de c_ij entre realizações.
+            Faixa (tracejado + fill_between): média ± z * sd(c_ij)/sqrt(R),
+            com z = n_sems (se informado) ou o quantil normal de ci_prob.
+            Diagonal (c_ii): escala da fonte i recuperada (alvo 1).
+            Fora da diagonal (c_ij): vazamento (crosstalk) da fonte j na saída i (alvo 0).
+            product_order='BA' (padrão) dá o sistema global y = B_hat x = (B_hat A) s.
+            product_order='AB' calcula A @ B_hat (coeficientes de A B_hat A^{-1} quando
+            avaliados no sistema global; mesmo espectro, mas sem a leitura escala/crosstalk).
+        """
+        from statistics import NormalDist
+        if product_order not in ('BA', 'AB'):
+            raise ValueError("product_order must be 'BA' or 'AB'.")
+        def __mean_band(values, ci_prob, n_sems):
+            # Mean across realizations (axis 0) and band mean ± z * SEM, SEM = sd/sqrt(R)
+            n = values.shape[0]
+            mean = np.mean(values, axis=0)
+            if n < 2:
+                nan = np.full_like(mean, np.nan)
+                return mean, nan, mean, mean
+            sem = np.std(values, axis=0, ddof=1)/np.sqrt(n)
+            z = n_sems if n_sems is not None else NormalDist().inv_cdf(0.5 + ci_prob/2)
+            return mean, sem, mean - z*sem, mean + z*sem
+        plt.rc(
+            'legend',
+            fontsize=legend_size,
+            title_fontsize=legend_size
+        )
+        plt.rcParams['axes.facecolor'] = 'white'
+        plt.rcParams['savefig.facecolor'] = 'white'
+        plt.rc('axes', labelsize=label_size)
+        plt.rc('xtick', labelsize=label_size)
+        plt.rc('ytick', labelsize=label_size)
+        # Mixing matrix (GenerateConfigs.get_continuous_configs -> configs['general']['A'])
+        general_cfg = parser.execution_config['general']
+        A_mat = np.asarray(general_cfg['A'] if A is None else A, dtype=float)
+        B_true = np.asarray(general_cfg['B'], dtype=float)
+        n = A_mat.shape[0]
+        if A_mat.shape != (n, n) or B_true.shape != (n, n):
+            raise ValueError('A and B must be square matrices of the same size.')
+        # Sanity check: true global system must be the identity
+        C_true = B_true @ A_mat if product_order == 'BA' else A_mat @ B_true
+        if not np.allclose(C_true, np.eye(n), atol=1e-8):
+            print('Warning: C computed with the true B is not the identity:\n{}'.format(C_true))
+        parsed_results = parser.parsed_results
+        if sources is not None:
+            parsed_results = {
+                k: v for k, v in parsed_results.items() if k in sources
+            }
+        # Get colormap
+        if cmap is None:
+            _cmap = plt.cm.copper(
+                np.linspace(0.1, 0.9, len(parsed_results))
+            )
+        else:
+            _cmap = plt.get_cmap(cmap)
+            _cmap = _cmap(np.linspace(0.1, 0.9, len(parsed_results)))
+        _cmap = [to_hex(c) for c in _cmap]
+        band_label = (
+            r'média $\pm$ {:g} SEM'.format(n_sems) if n_sems is not None
+            else 'média e IC {:.0f}% da média (SEM)'.format(100*ci_prob)
+        )
+        product_label = r'\widehat{\bf{B}}\bf{A}' if product_order == 'BA' \
+            else r'\bf{A}\widehat{\bf{B}}'
+        fig, axs = plt.subplots(
+            nrows=n, ncols=n,
+            figsize=(25,15),
+            squeeze=False
+        )
+        fig.suptitle(
+            r'Sistema global $\bf{C}=' + product_label + '$: ' + '{} - {} ({} entre realizações)'.format(
+                analysis_type, param_type, band_label
+            ),
+            fontsize=label_size
+        )
+        stats = []
+        for k, (source, source_results) in enumerate(parsed_results.items()):
+            # Retrieve results for analysis and parameter type
+            param_results = source_results[analysis_type][param_type]
+            grids = np.asarray(param_results['params'], dtype=float)       # (R, P)
+            if not np.allclose(grids, grids[0]):
+                raise ValueError(f'{source}: parameter grids differ between realizations.')
+            x = grids[0]
+            # Posterior means: (realizations, sweep points, n, n)
+            B_hat = np.asarray(np.stack(param_results['means']), dtype=float)
+            if only_converged and 'mcmc_converged' in param_results:
+                mask = np.asarray(param_results['mcmc_converged'], dtype=bool)
+                B_hat = B_hat[mask]
+            if B_hat.shape[1:] != (len(x), n, n):
+                raise ValueError(f'{source}: unexpected means shape {B_hat.shape}.')
+            # Global system per realization and sweep point
+            C = B_hat @ A_mat if product_order == 'BA' else A_mat @ B_hat
+            mean, sem, band_low, band_high = __mean_band(
+                C, ci_prob=ci_prob, n_sems=n_sems
+            )
+            for i, j in np.ndindex((n, n)):
+                ax = axs[i,j]
+                # Mean line
+                ax.plot(
+                    x,
+                    mean[:,i,j],
+                    color=_cmap[k],
+                    linewidth=5,
+                    label=source
+                )
+                # Band bounds
+                ax.plot(
+                    x,
+                    band_low[:,i,j],
+                    color=_cmap[k],
+                    linestyle='--'
+                )
+                ax.plot(
+                    x,
+                    band_high[:,i,j],
+                    color=_cmap[k],
+                    linestyle='--'
+                )
+                # Band fill
+                ax.fill_between(
+                    x,
+                    band_low[:,i,j],
+                    band_high[:,i,j],
+                    color=_cmap[k],
+                    alpha=0.2
+                )
+                if return_stats:
+                    for p_idx, p in enumerate(x):
+                        stats.append({
+                            'source': source,
+                            'coefficient': 'c{}{}'.format(i+1, j+1),
+                            param_type: p,
+                            'n_realizations': C.shape[0],
+                            'mean': mean[p_idx,i,j],
+                            'std': np.std(C[:,p_idx,i,j], ddof=1) if C.shape[0] > 1 else np.nan,
+                            'sem': sem[p_idx,i,j],
+                            'band_low': band_low[p_idx,i,j],
+                            'band_high': band_high[p_idx,i,j]
+                        })
+        for i, j in np.ndindex((n, n)):
+            ax = axs[i,j]
+            if log_x:
+                ax.set_xscale('log')
+            # Target: 1 on the diagonal (scale), 0 off the diagonal (crosstalk)
+            ax.axhline(
+                1.0 if i == j else 0.0,
+                color='gray',
+                linestyle='--'
+            )
+            ax.set_xlabel(
+                param_type if param_name is None else param_name,
+                fontsize=label_size
+            )
+            ax.set_ylabel(
+                r'$c_{{{}{}}}$'.format(i+1, j+1),
+                fontsize=label_size
+            )
+            ax.legend(
+                fontsize=legend_size
+            )
+            ax.set_axisbelow(True)
+            ax.grid(False, which='both')
+            ax.grid(
+                True,
+                which='major',
+                axis='both',
+                color='gray',
+                linestyle='--',
+                linewidth=0.5,
+                alpha=0.25,
+            )
+        # Save figure, if so specified
+        if save_dir is not None:
+            fig.savefig(
+                str(
+                    (save_dir / '{}.png'.format(save_name if save_name is not None else 'scale_crosstalk_{}_{}'.format(analysis_type, param_type)))
+                ),
+                bbox_inches='tight'
+            )
+        if return_stats:
+            return pd.DataFrame(stats)
+
+
 
     @staticmethod
     def visualize_IS_weights(
